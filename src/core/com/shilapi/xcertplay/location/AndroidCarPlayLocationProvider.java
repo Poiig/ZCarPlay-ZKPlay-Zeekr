@@ -234,8 +234,11 @@ public final class AndroidCarPlayLocationProvider implements com.shilapi.xcertpl
                 lastKnownLocation = null;
             }
             if (lastKnownLocation != null && com.shilapi.xcertplay.location.LocationSourcePolicy.INSTANCE.fpVerifyPlausible(lastKnownLocation.getLatitude(), lastKnownLocation.getLongitude())) {
-                this.latestFixes.put(str, lastKnownLocation);
-                com.shilapi.xcertplay.DiagnosticLog.i(TAG, "Seeded " + str + " location ageMs=" + fpAgeMs(lastKnownLocation));
+                long ageMs = fpAgeMs(lastKnownLocation);
+                if (com.shilapi.xcertplay.location.LocationPolicyHelper.shouldSeedLastKnownLocation(str, lastKnownLocation, ageMs, this.preferredLocationAgeMillis)) {
+                    this.latestFixes.put(str, lastKnownLocation);
+                    com.shilapi.xcertplay.DiagnosticLog.i(TAG, "Seeded " + str + " location ageMs=" + ageMs);
+                }
             }
         }
     }
@@ -338,7 +341,8 @@ public final class AndroidCarPlayLocationProvider implements com.shilapi.xcertpl
         this.fixArrived = false;
         android.location.Location locationFpNewestFix = fpNewestFix();
         this.lastSentFix = locationFpNewestFix;
-        if (locationFpNewestFix == null || !this.holdWhenParked) {
+        if (locationFpNewestFix == null || !this.holdWhenParked || !com.shilapi.xcertplay.location.LocationPolicyHelper.shouldUseParkedHold(locationFpNewestFix.getProvider())) {
+            this.parkedHold.reset();
             anchorUpdate = null;
         } else {
             com.shilapi.xcertplay.location.ParkedLocationHold parkedLocationHold = this.parkedHold;
@@ -398,7 +402,7 @@ public final class AndroidCarPlayLocationProvider implements com.shilapi.xcertpl
                 }
                 fValueOf = java.lang.Float.valueOf(locationFpNewestFix.getAccuracy());
                 fValueOf.floatValue();
-                if (locationFpNewestFix.hasAccuracy()) {
+                if (!locationFpNewestFix.hasAccuracy()) {
                     fValueOf = null;
                 }
                 if (fValueOf != null) {
@@ -419,7 +423,7 @@ public final class AndroidCarPlayLocationProvider implements com.shilapi.xcertpl
             d2 = dFpRecentAxleVel;
             fValueOf = java.lang.Float.valueOf(locationFpNewestFix.getAccuracy());
             fValueOf.floatValue();
-            if (locationFpNewestFix.hasAccuracy()) {
+            if (!locationFpNewestFix.hasAccuracy()) {
                 fValueOf = null;
             }
             if (fValueOf != null) {

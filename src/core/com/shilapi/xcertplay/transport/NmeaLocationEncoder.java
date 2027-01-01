@@ -35,20 +35,7 @@ public final class NmeaLocationEncoder {
         java.lang.String str5 = format("%02d%02d%02d", java.lang.Integer.valueOf(timestampOfEpochMilli.getDay()), java.lang.Integer.valueOf(timestampOfEpochMilli.getMonth()), java.lang.Integer.valueOf(timestampOfEpochMilli.getYear() % 100));
         com.shilapi.xcertplay.transport.NmeaLocationEncoder.NmeaCoordinate nmeaCoordinateFpOpDegreesToNmea = fpOpDegreesToNmea(fix.fpFetchLatitudeDegrees(), true);
         com.shilapi.xcertplay.transport.NmeaLocationEncoder.NmeaCoordinate nmeaCoordinateFpOpDegreesToNmea2 = fpOpDegreesToNmea(fix.fpFetchLongitudeDegrees(), false);
-        java.lang.Double dFpFetchAccuracyMeters = fix.fpFetchAccuracyMeters();
-        if (dFpFetchAccuracyMeters != null) {
-            double dDoubleValue = dFpFetchAccuracyMeters.doubleValue();
-            if (java.lang.Math.abs(dDoubleValue) > Double.MAX_VALUE || dDoubleValue <= 0.0d) {
-                dFpFetchAccuracyMeters = null;
-            }
-            if (dFpFetchAccuracyMeters != null) {
-                dMin = java.lang.Math.min(50.0d, java.lang.Math.max(0.5d, dFpFetchAccuracyMeters.doubleValue() / 5.0d));
-            } else {
-                dMin = 1.0d;
-            }
-        } else {
-            dMin = 1.0d;
-        }
+        dMin = com.shilapi.xcertplay.location.LocationPolicyHelper.computeNmeaHdop(fix.fpFetchAccuracyMeters());
         java.lang.Double dFpFetchAltitudeMeters = fix.fpFetchAltitudeMeters();
         if (dFpFetchAltitudeMeters == null) {
             str = "0.0";
@@ -65,19 +52,7 @@ public final class NmeaLocationEncoder {
                 str = "0.0";
             }
         }
-        java.lang.Integer numFpFetchSatellitesUsed = fix.fpFetchSatellitesUsed();
-        if (numFpFetchSatellitesUsed == null) {
-            iCoerceAtMost = 8;
-        } else {
-            if (numFpFetchSatellitesUsed.intValue() <= 0) {
-                numFpFetchSatellitesUsed = null;
-            }
-            if (numFpFetchSatellitesUsed != null) {
-                iCoerceAtMost = kotlin.ranges.RangesKt.coerceAtMost(numFpFetchSatellitesUsed.intValue(), 12);
-            } else {
-                iCoerceAtMost = 8;
-            }
-        }
+        iCoerceAtMost = com.shilapi.xcertplay.location.LocationPolicyHelper.computeNmeaSatellites(fix.fpFetchSatellitesUsed());
         java.lang.String str6 = "GPGGA," + str4 + "," + nmeaCoordinateFpOpDegreesToNmea.getValue() + "," + nmeaCoordinateFpOpDegreesToNmea.fpFetchHemisphere() + "," + nmeaCoordinateFpOpDegreesToNmea2.getValue() + "," + nmeaCoordinateFpOpDegreesToNmea2.fpFetchHemisphere() + ",1," + format("%02d", java.lang.Integer.valueOf(iCoerceAtMost)) + "," + format("%.1f", java.lang.Double.valueOf(dMin)) + "," + str + ",M,0.0,M,,";
         java.lang.Double dFpFetchVelMetersPerSecond = fix.fpFetchVelMetersPerSecond();
         if (dFpFetchVelMetersPerSecond != null) {

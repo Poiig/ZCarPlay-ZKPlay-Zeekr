@@ -32,6 +32,7 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -58,6 +59,8 @@ public final class FreePlayAnalytics {
     private static final int MAX_SESSION_BREADCRUMBS = 24;
     private static final long STARTUP_BASELINE_DELAY_MS = 4_000L;
     private static final long TEARDOWN_RACE_WINDOW_MS = 3_000L;
+    private static final long WIRED_TEARDOWN_RACE_WINDOW_MS = 8_000L;
+    private static final long STAGE_BREADCRUMB_MIN_INTERVAL_MS = 800L;
 
     private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
     private static final AtomicBoolean BASELINE_QUEUED = new AtomicBoolean(false);
@@ -71,12 +74,16 @@ public final class FreePlayAnalytics {
     private static volatile long processStartElapsedMs;
     private static volatile long currentSessionStartMs;
     private static volatile long currentSessionActiveMs;
+    private static volatile boolean currentSessionSawBackground;
     private static volatile boolean currentSessionFirstFrameReported;
+    private static volatile long lastForegroundResumeElapsedMs;
     private static volatile long lastNormalEndElapsedMs;
     private static volatile long lastTransportErrorClosedSessionElapsedMs;
     private static volatile long totalConnectedDurationSec;
     private static volatile String lastPeerModel = "";
     private static volatile String lastSessionState = "idle";
+    private static volatile String lastConnectionStage = "";
+    private static volatile long lastConnectionStageBreadcrumbMs;
     private static volatile String lastTransportError = "";
     private static volatile long lastUsageFlushMs;
 
@@ -387,11 +394,13 @@ public final class FreePlayAnalytics {
                 }
                 fpRecordBreadcrumb("device_info" + (lastPeerModel.isEmpty() ? "" : (" model=" + lastPeerModel)));
             } else if ("active".equals(state)) {
+                boolean activeInBg = LIVE_ACTIVITIES.get() <= 0;
                 synchronized (SESSION_STATS_LOCK) {
                     if (currentSessionActiveMs > 0L) {
                         totalConnectedDurationSec += Math.max(0L, (now - currentSessionActiveMs) / 1000L);
                     }
                     currentSessionActiveMs = now;
+                    currentSessionSawBackground = activeInBg;
                     currentSessionFirstFrameReported = false;
                     lastNormalEndElapsedMs = 0L;
                     lastTransportErrorClosedSessionElapsedMs = 0L;
@@ -400,12 +409,18 @@ public final class FreePlayAnalytics {
                     }
                 }
                 int count = SESSION_CONNECTED_COUNT.incrementAndGet();
-                fpRecordBreadcrumb("active #" + count + (lastPeerModel.isEmpty() ? "" : (" " + lastPeerModel)));
+                fpRecordBreadcrumb("active #" + count
+                        + (activeInBg ? " bg" : "")
+                        + (lastPeerModel.isEmpty() ? "" : (" " + lastPeerModel)));
             } else if ("video_ready".equals(state)) {
                 long activeMs;
+                boolean sawBackground;
+                long fgResumeMs;
                 boolean shouldReport;
                 synchronized (SESSION_STATS_LOCK) {
                     activeMs = currentSessionActiveMs;
+                    sawBackground = currentSessionSawBackground;
+                    fgResumeMs = lastForegroundResumeElapsedMs;
                     shouldReport = activeMs > 0L && !currentSessionFirstFrameReported;
                     if (shouldReport) {
                         currentSessionFirstFrameReported = true;
@@ -415,12 +430,8 @@ public final class FreePlayAnalytics {
                     fpRecordBreadcrumb("video_ready(resume)");
                     return;
                 }
-                long firstFrameMs = Math.max(0L, now - activeMs);
-                fpRecordBreadcrumb("video_ready firstFrame=" + firstFrameMs + "ms"
-                        + (lastPeerModel.isEmpty() ? "" : (" " + lastPeerModel)));
-                String reason = "CarPlay 首帧就绪"
-                        + (lastPeerModel.isEmpty() ? "" : (" (" + lastPeerModel + ")"))
-                        + " 耗时=" + firstFrameMs + "ms";
+                fpRecordBreadcrumb(fpFormatFirstFrameBreadcrumb(lastPeerModel, activeMs, now, sawBackground, fgResumeMs));
+                String reason = fpFormatFirstFrameReason(lastPeerModel, activeMs, now, sawBackground, fgResumeMs);
                 TelemetryQueueClient.fpInstance().fpEnqueueAsync(
                         "carplay_connected",
                         reason,
@@ -449,6 +460,7 @@ public final class FreePlayAnalytics {
                     }
                     currentSessionActiveMs = 0L;
                     currentSessionStartMs = 0L;
+                    currentSessionSawBackground = false;
                     currentSessionFirstFrameReported = false;
                 }
                 if (skipDuplicateAfterError) {
@@ -489,6 +501,7 @@ public final class FreePlayAnalytics {
                     }
                     currentSessionActiveMs = 0L;
                     currentSessionStartMs = 0L;
+                    currentSessionSawBackground = false;
                     currentSessionFirstFrameReported = false;
                 }
                 if (suppressedTag != null) {
@@ -544,7 +557,7 @@ public final class FreePlayAnalytics {
     /**
      * 对无活跃 CarPlay 会话时的 transport_error 做分类去重：
      * - 正常结束 3 秒窗口内的 Socket closed -> "teardown_socket_closed"
-     * - 正常结束 3 秒窗口内的有线 NCM 断连 -> "teardown_usb_disconnect"
+     * - 正常结束 8 秒窗口内的有线 NCM 断连 -> "teardown_usb_disconnect"（兼容部分 USB 控制器拔线后延迟上报断连）
      * - 无活跃会话的空闲监听 Socket closed -> "idle_socket_closed"
      * - 其他真实异常返回 null，正常记录 carplay_error。
      */
@@ -552,19 +565,252 @@ public final class FreePlayAnalytics {
             String safeErr,
             long nowElapsedMs,
             long lastNormalEndMs) {
-        boolean inTeardownWindow = lastNormalEndMs > 0L
+        boolean inSocketTeardownWindow = lastNormalEndMs > 0L
                 && nowElapsedMs >= lastNormalEndMs
                 && (nowElapsedMs - lastNormalEndMs) <= TEARDOWN_RACE_WINDOW_MS;
-        if (inTeardownWindow && fpIsSocketClosedError(safeErr)) {
+        boolean inWiredTeardownWindow = lastNormalEndMs > 0L
+                && nowElapsedMs >= lastNormalEndMs
+                && (nowElapsedMs - lastNormalEndMs) <= WIRED_TEARDOWN_RACE_WINDOW_MS;
+        if (inSocketTeardownWindow && fpIsSocketClosedError(safeErr)) {
             return "teardown_socket_closed";
         }
-        if (inTeardownWindow && fpIsWiredDisconnectError(safeErr)) {
+        if (inWiredTeardownWindow && fpIsWiredDisconnectError(safeErr)) {
             return "teardown_usb_disconnect";
         }
         if (fpIsSocketClosedError(safeErr)) {
             return "idle_socket_closed";
         }
         return null;
+    }
+
+    /** 构造首帧就绪事件的 reason，区分前台正常建连与后台建连后切回前台，避免后台等待时长污染首帧耗时指标。 */
+    public static String fpFormatFirstFrameReason(
+            String peerModel,
+            long activeMs,
+            long readyMs,
+            boolean sawBackground,
+            long fgResumeMs) {
+        String peer = (peerModel == null || peerModel.trim().isEmpty()) ? "" : (" (" + peerModel.trim() + ")");
+        long totalMs = Math.max(0L, readyMs - activeMs);
+        if (!sawBackground) {
+            return "CarPlay 首帧就绪" + peer + " 耗时=" + totalMs + "ms";
+        }
+        if (fgResumeMs >= activeMs && fgResumeMs <= readyMs) {
+            long fgMs = Math.max(0L, readyMs - fgResumeMs);
+            long bgWaitSec = Math.max(0L, (fgResumeMs - activeMs) / 1000L);
+            return "CarPlay 后台建连首帧就绪" + peer + " 前台出帧=" + fgMs + "ms（后台等待=" + bgWaitSec + "s）";
+        }
+        return "CarPlay 后台建连首帧就绪" + peer + " 总耗时=" + totalMs + "ms";
+    }
+
+    /** 构造首帧就绪事件的面包屑摘要。 */
+    public static String fpFormatFirstFrameBreadcrumb(
+            String peerModel,
+            long activeMs,
+            long readyMs,
+            boolean sawBackground,
+            long fgResumeMs) {
+        String peer = (peerModel == null || peerModel.trim().isEmpty()) ? "" : (" " + peerModel.trim());
+        long totalMs = Math.max(0L, readyMs - activeMs);
+        if (!sawBackground) {
+            return "video_ready firstFrame=" + totalMs + "ms" + peer;
+        }
+        if (fgResumeMs >= activeMs && fgResumeMs <= readyMs) {
+            long fgMs = Math.max(0L, readyMs - fgResumeMs);
+            long bgWaitSec = Math.max(0L, (fgResumeMs - activeMs) / 1000L);
+            return "video_ready(bg) fgFirstFrame=" + fgMs + "ms bgWait=" + bgWaitSec + "s" + peer;
+        }
+        return "video_ready(bg) total=" + totalMs + "ms" + peer;
+    }
+
+    /**
+     * 对 CarPlayHostActivity.describe 产出的无键名热点/Wi-Fi 阶段模板执行裸 SSID 脱敏：
+     * - Existing Wi-Fi ready: <SSID> · <band> · channel <ch> · <ip>（含各语言本地化模板）
+     * - Hotspot ready: <backend>, <SSID>, <band>, channel <ch>（含中/日/阿/欧多语言分隔符）
+     * 在 UTF-8 长度裁剪前执行，避免超长 SSID 顶掉尾部频段或绕过匹配。
+     */
+    static String fpScrubConnectionStageTemplates(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        int colonIdx = -1;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == ':' || c == '：') {
+                colonIdx = i;
+                break;
+            }
+        }
+        if (colonIdx <= 0 || colonIdx + 1 >= text.length()) {
+            return text;
+        }
+        String prefix = text.substring(0, colonIdx + 1);
+        String prefixLower = prefix.toLowerCase(Locale.US);
+        String body = text.substring(colonIdx + 1);
+        String leadingSpace = (!body.isEmpty() && body.charAt(0) == ' ') ? " " : "";
+        String bodyTrim = body.trim();
+        if (bodyTrim.isEmpty()) {
+            return text;
+        }
+
+        boolean isReadyPrefix = prefixLower.contains("ready")
+                || prefix.contains("就绪") || prefix.contains("就緒")
+                || prefix.contains("接続済み") || prefix.contains("準備完了")
+                || prefixLower.contains("bereit") || prefix.contains("준비됨")
+                || prefixLower.contains("pronto") || prefixLower.contains("hazır")
+                || prefixLower.contains("lista") || prefixLower.contains("listo")
+                || prefixLower.contains("готова") || prefixLower.contains("готовий")
+                || prefix.contains("جاهزة");
+
+        // 1. Existing Wi-Fi ready 模板：<prefix>: <SSID> · <band> · <channel> · <addr>
+        if (prefixLower.contains("wi-fi") || prefixLower.contains("wifi") || prefixLower.contains("wlan")) {
+            List<Integer> dotPositions = new ArrayList<Integer>();
+            int pos = 0;
+            while (true) {
+                int idx = bodyTrim.indexOf(" · ", pos);
+                if (idx < 0) {
+                    break;
+                }
+                dotPositions.add(Integer.valueOf(idx));
+                pos = idx + 3;
+            }
+            if (dotPositions.size() >= 3) {
+                int tailStart = dotPositions.get(dotPositions.size() - 3).intValue();
+                return prefix + leadingSpace + "<REDACTED_SSID>" + bodyTrim.substring(tailStart);
+            }
+            if (!dotPositions.isEmpty()) {
+                int firstDot = dotPositions.get(0).intValue();
+                return prefix + leadingSpace + "<REDACTED_SSID>" + bodyTrim.substring(firstDot);
+            }
+            return isReadyPrefix ? (prefix + leadingSpace + "<REDACTED_SSID>") : text;
+        }
+
+        // 2. Hotspot ready 模板：<prefix>: <backend>, <SSID>, <band>, <channel>（兼容 , / 、 / ， / ،）
+        boolean isHotspotPrefix = prefixLower.contains("hotspot")
+                || prefix.contains("热点") || prefix.contains("熱點")
+                || prefix.contains("ホットスポット") || prefix.contains("핫스팟")
+                || prefixLower.contains("точка доступа") || prefixLower.contains("точка доступу")
+                || prefixLower.contains("erişim noktası") || prefixLower.contains("punto de acceso")
+                || prefix.contains("نقطة الاتصال");
+        if (isHotspotPrefix) {
+            List<Integer> seps = new ArrayList<Integer>();
+            for (int i = 0; i < bodyTrim.length(); i++) {
+                char c = bodyTrim.charAt(i);
+                if (c == ',' || c == '、' || c == '，' || c == '،') {
+                    seps.add(Integer.valueOf(i));
+                }
+            }
+            if (seps.size() >= 3) {
+                int firstSep = seps.get(0).intValue();
+                // 优先定位 <band>（2.4/5/6 GHz）前的分隔符，避免 SSID 含逗号或尾部追加句子含逗号时偏移
+                int ssidEndSep = -1;
+                for (int i = 1; i < seps.size(); i++) {
+                    int sIdx = seps.get(i).intValue();
+                    String after = bodyTrim.substring(sIdx + 1).trim().toLowerCase(Locale.US);
+                    if (after.startsWith("2.4 ghz") || after.startsWith("2.4ghz")
+                            || after.startsWith("5 ghz") || after.startsWith("5ghz")
+                            || after.startsWith("6 ghz") || after.startsWith("6ghz")) {
+                        ssidEndSep = sIdx;
+                        break;
+                    }
+                }
+                if (ssidEndSep < 0) {
+                    ssidEndSep = seps.get(seps.size() - 2).intValue();
+                }
+                String sepPad = (firstSep + 1 < bodyTrim.length() && bodyTrim.charAt(firstSep + 1) == ' ') ? " " : "";
+                return prefix + leadingSpace
+                        + bodyTrim.substring(0, firstSep + 1)
+                        + sepPad + "<REDACTED_SSID>"
+                        + bodyTrim.substring(ssidEndSep);
+            }
+            if (seps.size() >= 1 && isReadyPrefix) {
+                int firstSep = seps.get(0).intValue();
+                String sepPad = (firstSep + 1 < bodyTrim.length() && bodyTrim.charAt(firstSep + 1) == ' ') ? " " : "";
+                String tail = seps.size() == 2 ? bodyTrim.substring(seps.get(1).intValue()) : "";
+                return prefix + leadingSpace
+                        + bodyTrim.substring(0, firstSep + 1)
+                        + sepPad + "<REDACTED_SSID>"
+                        + tail;
+            }
+            return isReadyPrefix ? (prefix + leadingSpace + "<REDACTED_SSID>") : text;
+        }
+        return text;
+    }
+
+    /** 归一化并脱敏连接阶段文案：优先取英文标准阶段（canonicalStage），回退展示文案，先剥离模板裸 SSID 再做通用脱敏与 120 字节裁剪。 */
+    public static String fpNormalizeConnectionStage(String displayStage, String canonicalStage, String apiKey) {
+        String raw = (canonicalStage != null && !canonicalStage.trim().isEmpty())
+                ? canonicalStage
+                : displayStage;
+        if (raw == null) {
+            return "";
+        }
+        String singleLine = raw.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ').trim();
+        if (singleLine.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(singleLine.length());
+        boolean prevSpace = false;
+        for (int i = 0; i < singleLine.length(); i++) {
+            char c = singleLine.charAt(i);
+            if (c == ' ') {
+                if (!prevSpace) {
+                    sb.append(c);
+                    prevSpace = true;
+                }
+            } else {
+                sb.append(c);
+                prevSpace = false;
+            }
+        }
+        String templateScrubbed = fpScrubConnectionStageTemplates(sb.toString());
+        String scrubbed = AnalyticsPolicy.fpScrubSensitive(templateScrubbed, apiKey == null ? "" : apiKey);
+        return AnalyticsPolicy.fpTrimUtf8Bytes(scrubbed.trim(), 120);
+    }
+
+    private static boolean fpIsCriticalConnectionStage(String normalized) {
+        if (normalized == null || normalized.isEmpty()) {
+            return false;
+        }
+        String lower = normalized.toLowerCase(Locale.US);
+        return lower.contains("fail") || lower.contains("error") || lower.contains("timeout")
+                || lower.contains("denied") || lower.contains("permission") || lower.contains("not ready")
+                || lower.contains("exhausted") || lower.contains("could not") || lower.contains("unavailable")
+                || normalized.contains("失败") || normalized.contains("超时") || normalized.contains("权限");
+    }
+
+    /** 记录 CarPlay 主界面连接阶段变化（连续去重 + 节流，便于排查 0 连接会话卡在哪一步）。 */
+    public static void fpRecordConnectionStage(String displayStage, String canonicalStage) {
+        try {
+            String normalized = fpNormalizeConnectionStage(displayStage, canonicalStage, AnalyticsConfig.API_KEY);
+            if (normalized.isEmpty()) {
+                return;
+            }
+            long now = SystemClock.elapsedRealtime();
+            boolean shouldBreadcrumb = false;
+            synchronized (SESSION_STATS_LOCK) {
+                if (normalized.equals(lastConnectionStage)) {
+                    return;
+                }
+                lastConnectionStage = normalized;
+                if (lastConnectionStageBreadcrumbMs == 0L
+                        || fpIsCriticalConnectionStage(normalized)
+                        || now < lastConnectionStageBreadcrumbMs
+                        || (now - lastConnectionStageBreadcrumbMs) >= STAGE_BREADCRUMB_MIN_INTERVAL_MS) {
+                    lastConnectionStageBreadcrumbMs = now;
+                    shouldBreadcrumb = true;
+                }
+            }
+            if (shouldBreadcrumb) {
+                fpRecordBreadcrumb("stage=" + normalized);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 单参数重载，供仅有一个阶段文案的场景调用。 */
+    public static void fpRecordConnectionStage(String stage) {
+        fpRecordConnectionStage(stage, stage);
     }
 
     private static void fpRegisterLifecycleCallbacks(Context app) {
@@ -578,7 +824,10 @@ public final class FreePlayAnalytics {
 
             @Override
             public void onActivityStarted(Activity activity) {
-                LIVE_ACTIVITIES.incrementAndGet();
+                int prev = LIVE_ACTIVITIES.getAndIncrement();
+                if (prev <= 0) {
+                    lastForegroundResumeElapsedMs = SystemClock.elapsedRealtime();
+                }
             }
 
             @Override
@@ -594,6 +843,11 @@ public final class FreePlayAnalytics {
                 int remaining = LIVE_ACTIVITIES.decrementAndGet();
                 if (remaining <= 0) {
                     LIVE_ACTIVITIES.set(0);
+                    synchronized (SESSION_STATS_LOCK) {
+                        if (currentSessionActiveMs > 0L && !currentSessionFirstFrameReported) {
+                            currentSessionSawBackground = true;
+                        }
+                    }
                     fpMaybeReportBackgroundSummary();
                 }
             }
@@ -732,6 +986,9 @@ public final class FreePlayAnalytics {
                 totalSecSnapshot = totalConnectedDurationSec + liveSec;
             }
             st.put("session_connected_duration_sec", totalSecSnapshot);
+            if (!lastConnectionStage.isEmpty()) {
+                st.put("last_connection_stage", lastConnectionStage);
+            }
             if (!lastPeerModel.isEmpty()) {
                 st.put("peer_device_model", lastPeerModel);
             }
@@ -1064,6 +1321,7 @@ public final class FreePlayAnalytics {
             proc = pb.start();
             final java.lang.Process pRef = proc;
             final ArrayDeque<String> matched = new ArrayDeque<String>(MAX_LOGCAT_LINES + 4);
+            final int[] bqTimedOutCount = new int[1];
             Thread reader = new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -1073,19 +1331,8 @@ public final class FreePlayAnalytics {
                                 new InputStreamReader(pRef.getInputStream(), StandardCharsets.UTF_8));
                         String line;
                         while ((line = br.readLine()) != null) {
-                            String trimmed = line.trim();
-                            if (trimmed.isEmpty() || trimmed.startsWith("--------- beginning of")) {
-                                continue;
-                            }
-                            if (!fpIsRelevantLogcatLine(trimmed)) {
-                                continue;
-                            }
                             synchronized (matched) {
-                                if (matched.size() >= MAX_LOGCAT_LINES) {
-                                    matched.pollFirst();
-                                }
-                                matched.offerLast("[logcat] " + AnalyticsPolicy.fpTrimUtf8Bytes(
-                                        AnalyticsPolicy.fpScrubSensitive(trimmed, AnalyticsConfig.API_KEY), 380));
+                                fpAcceptLogcatLine(line, matched, MAX_LOGCAT_LINES, bqTimedOutCount, AnalyticsConfig.API_KEY);
                             }
                         }
                     } catch (Throwable ignored) {
@@ -1106,6 +1353,7 @@ public final class FreePlayAnalytics {
                 proc.waitFor(300L, TimeUnit.MILLISECONDS);
             }
             synchronized (matched) {
+                fpFinalizeLogcatBurstSummary(matched, MAX_LOGCAT_LINES, bqTimedOutCount[0]);
                 for (String s : matched) {
                     out.put(s);
                 }
@@ -1119,6 +1367,69 @@ public final class FreePlayAnalytics {
                 }
             }
         }
+    }
+
+    /** 识别车机 SurfaceView 高频刷屏的 BufferQueueProducer dequeueBuffer,TIMED_OUT 日志（不影响 abandoned 等致命行）。 */
+    static boolean fpIsBufferQueueTimedOutLine(String line) {
+        return line != null
+                && line.contains("BufferQueueProducer")
+                && line.contains("dequeueBuffer")
+                && line.contains("TIMED_OUT");
+    }
+
+    static boolean fpAcceptLogcatLine(
+            String rawLine,
+            ArrayDeque<String> matched,
+            int maxLines,
+            int[] bqTimedOutCount,
+            String apiKey) {
+        if (rawLine == null) {
+            return false;
+        }
+        String trimmed = rawLine.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith("--------- beginning of")) {
+            return false;
+        }
+        if (!fpIsRelevantLogcatLine(trimmed)) {
+            return false;
+        }
+        // 单次抓取内仅保留第 1 条 dequeueBuffer TIMED_OUT 原文，折叠后续重复刷屏行以保护诊断配额
+        if (fpIsBufferQueueTimedOutLine(trimmed)) {
+            int count = ++bqTimedOutCount[0];
+            if (count > 1) {
+                return false;
+            }
+        }
+        if (matched.size() >= maxLines) {
+            matched.pollFirst();
+        }
+        matched.offerLast("[logcat] " + AnalyticsPolicy.fpTrimUtf8Bytes(
+                AnalyticsPolicy.fpScrubSensitive(trimmed, apiKey == null ? "" : apiKey), 380));
+        return true;
+    }
+
+    static void fpFinalizeLogcatBurstSummary(ArrayDeque<String> matched, int maxLines, int bqTimedOutCount) {
+        if (bqTimedOutCount <= 1 || maxLines <= 0) {
+            return;
+        }
+        if (matched.size() >= maxLines) {
+            matched.pollFirst();
+        }
+        matched.offerLast("[logcat] [collapsed] BufferQueueProducer dequeueBuffer,TIMED_OUT 重复省略 x"
+                + (bqTimedOutCount - 1));
+    }
+
+    /** 纯离线测试入口：对批量 logcat 行执行过滤、突发折叠与脱敏。 */
+    public static List<String> fpFilterLogcatLines(List<String> rawLines, int maxLines, String apiKey) {
+        ArrayDeque<String> matched = new ArrayDeque<String>(Math.max(4, maxLines + 2));
+        int[] bqTimedOutCount = new int[1];
+        if (rawLines != null && maxLines > 0) {
+            for (String line : rawLines) {
+                fpAcceptLogcatLine(line, matched, maxLines, bqTimedOutCount, apiKey);
+            }
+            fpFinalizeLogcatBurstSummary(matched, maxLines, bqTimedOutCount[0]);
+        }
+        return new ArrayList<String>(matched);
     }
 
     static boolean fpIsRelevantLogcatLine(String line) {
@@ -1150,7 +1461,9 @@ public final class FreePlayAnalytics {
                         || line.contains("requested max input size")))
                 || line.contains("requestLayout() improperly called")
                 || line.contains("SLF4J:")
-                || line.contains("lwIP assert: sizeof(struct ip6_reass_helper)")) {
+                || line.contains("lwIP assert: sizeof(struct ip6_reass_helper)")
+                || line.contains("persist.vendor.buffers.more.apps")
+                || line.contains("vendor_display_buffer_prop")) {
             return false;
         }
         if (line.contains("FreePlay") || line.contains("ZCarPlay") || line.contains("xcertplay")

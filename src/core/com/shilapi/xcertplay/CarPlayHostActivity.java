@@ -12292,6 +12292,7 @@ public class CarPlayHostActivity extends androidx.activity.ComponentActivity {
 
     private final void fpAssignConnStageCore(java.lang.String str, java.lang.String str2) {
         this.latestStage = str;
+        com.freeplay.analytics.FreePlayAnalytics.fpRecordConnectionStage(str, str2);
         android.widget.TextView textView = this.stageStatusView;
         if (textView != null) {
             textView.setText(fpOpFriendlyStage(str, str2));

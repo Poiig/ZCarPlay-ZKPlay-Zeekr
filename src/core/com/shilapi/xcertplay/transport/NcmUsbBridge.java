@@ -657,7 +657,7 @@ public final class NcmUsbBridge implements java.io.Closeable {
     }
 
     private final java.lang.Integer readChunk(long timeoutMillis) throws com.shilapi.xcertplay.transport.IphoneUsbException {
-        final android.hardware.usb.UsbRequest usbRequest;
+        android.hardware.usb.UsbRequest usbRequest;
         com.shilapi.xcertplay.transport.UsbReadQueueResult usbReadQueueResultQueue;
         java.lang.Object obj;
         checkOpen();
@@ -680,11 +680,28 @@ public final class NcmUsbBridge implements java.io.Closeable {
                     com.shilapi.xcertplay.transport.UsbReadQueuePolicy usbReadQueuePolicy = this.readQueuePolicy;
                     java.nio.ByteBuffer byteBuffer = this.directReadBuffer;
                     kotlin.jvm.internal.Intrinsics.checkNotNullExpressionValue(byteBuffer, "directReadBuffer");
+                    final android.hardware.usb.UsbRequest initialReq = usbRequest;
                     usbReadQueueResultQueue = usbReadQueuePolicy.queue(byteBuffer, new com.shilapi.xcertplay.transport.NcmUsbBridge$readChunk$request$1$queued$1(this), new kotlin.jvm.functions.Function1() { // from class: com.shilapi.xcertplay.transport.NcmUsbBridge$$ExternalSyntheticLambda5
                         public final java.lang.Object invoke(java.lang.Object obj2) {
-                            return java.lang.Boolean.valueOf(com.shilapi.xcertplay.transport.NcmUsbBridge.readChunk$lambda$30$lambda$29(this.f$0, usbRequest, (java.nio.ByteBuffer) obj2));
+                            return java.lang.Boolean.valueOf(com.shilapi.xcertplay.transport.NcmUsbBridge.readChunk$lambda$30$lambda$29(this.f$0, initialReq, (java.nio.ByteBuffer) obj2));
                         }
                     });
+                    if (!usbReadQueueResultQueue.fpFetchQueued()) {
+                        android.hardware.usb.UsbRequest retryReq = com.shilapi.xcertplay.transport.NcmReadRetryHelper.recreateUsbReadRequest(this.connection, this.inEndpoint, usbRequest);
+                        if (retryReq != null) {
+                            usbRequest = retryReq;
+                            this.readRequest = retryReq;
+                            this.directReadBuffer.clear();
+                            final android.hardware.usb.UsbRequest finalRetryReq = retryReq;
+                            usbReadQueueResultQueue = usbReadQueuePolicy.queue(byteBuffer, new com.shilapi.xcertplay.transport.NcmUsbBridge$readChunk$request$1$queued$1(this), new kotlin.jvm.functions.Function1() { // from class: com.shilapi.xcertplay.transport.NcmUsbBridge$$ExternalSyntheticLambda5
+                                public final java.lang.Object invoke(java.lang.Object obj2) {
+                                    return java.lang.Boolean.valueOf(com.shilapi.xcertplay.transport.NcmUsbBridge.readChunk$lambda$30$lambda$29(this.f$0, finalRetryReq, (java.nio.ByteBuffer) obj2));
+                                }
+                            });
+                        } else {
+                            this.readRequest = null;
+                        }
+                    }
                     if (!usbReadQueueResultQueue.fpFetchQueued()) {
                         int i = android.os.Build.VERSION.SDK_INT;
                         java.lang.String strFpDescribeBusEndpoint = com.shilapi.xcertplay.transport.IphoneUsbHostKt.fpDescribeBusEndpoint(this.inEndpoint);

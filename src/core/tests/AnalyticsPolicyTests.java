@@ -416,6 +416,151 @@ public final class AnalyticsPolicyTests {
                 "01-01 18:49:51.001 E/xcertplay-usb(20031): Android could not queue the NCM read request"),
                 "不得误滤真实 USB 传输异常日志");
 
+        // 21. v1.0.22 回归：有线拔线 8 秒窗口、后台建连首帧指标区分、连接阶段归一化、BufferQueue 刷屏折叠与非极氪属性门禁
+        checkEq("teardown_usb_disconnect",
+                classifyNonActive.invoke(null, "Android could not queue the NCM read request (api=32)", 17_999L, 10_000L),
+                "正常结束 8 秒窗口内的延迟有线 NCM 断连应归类为 teardown_usb_disconnect");
+        checkEq("teardown_usb_disconnect",
+                classifyNonActive.invoke(null, "NCM bridge is closed", 18_000L, 10_000L),
+                "正常结束恰好 8 秒边界的有线 NCM 断连应归类为 teardown_usb_disconnect");
+        check(classifyNonActive.invoke(null, "NCM bridge is closed", 18_001L, 10_000L) == null,
+                "超过 8 秒窗口的有线 NCM 断连必须照常上报");
+        checkEq("idle_socket_closed",
+                classifyNonActive.invoke(null, "Socket closed", 13_001L, 10_000L),
+                "超过 3 秒窗口的 Socket closed 仍维持空闲归类而非 teardown");
+        check(classifyNonActive.invoke(null, "Android could not queue the NCM read request (api=32)", 5_000L, 0L) == null,
+                "冷插拔无历史正常结束时有线 NCM 异常不得抑制");
+
+        java.lang.reflect.Method fmtFfReason = analyticsCls.getDeclaredMethod(
+                "fpFormatFirstFrameReason", String.class, long.class, long.class, boolean.class, long.class);
+        java.lang.reflect.Method fmtFfCrumb = analyticsCls.getDeclaredMethod(
+                "fpFormatFirstFrameBreadcrumb", String.class, long.class, long.class, boolean.class, long.class);
+        checkEq("CarPlay 首帧就绪 (iPhone17,1) 耗时=820ms",
+                fmtFfReason.invoke(null, "iPhone17,1", 10_000L, 10_820L, false, 0L),
+                "前台正常建连的首帧 reason 格式应保持兼容");
+        checkEq("video_ready firstFrame=820ms iPhone17,1",
+                fmtFfCrumb.invoke(null, "iPhone17,1", 10_000L, 10_820L, false, 0L),
+                "前台正常建连的首帧面包屑格式应保持兼容");
+        checkEq("CarPlay 后台建连首帧就绪 (iPhone17,1) 前台出帧=474ms（后台等待=253s）",
+                fmtFfReason.invoke(null, "iPhone17,1", 1_000L, 254_474L, true, 254_000L),
+                "后台建连切回前台后应拆分前台出帧耗时与后台等待时长");
+        checkEq("video_ready(bg) fgFirstFrame=474ms bgWait=253s iPhone17,1",
+                fmtFfCrumb.invoke(null, "iPhone17,1", 1_000L, 254_474L, true, 254_000L),
+                "后台建连切回前台的面包屑应清晰区分 fgFirstFrame 与 bgWait");
+        checkEq("CarPlay 后台建连首帧就绪 总耗时=253474ms",
+                fmtFfReason.invoke(null, "", 1_000L, 254_474L, true, 500L),
+                "未观测到后台切前台时间点时应安全标注为后台建连总耗时");
+
+        java.lang.reflect.Method normStage = analyticsCls.getDeclaredMethod(
+                "fpNormalizeConnectionStage", String.class, String.class, String.class);
+        checkEq("Waiting for iPhone",
+                normStage.invoke(null, "等待连接 iPhone", "  Waiting\nfor\tiPhone  ", "secret_key_123456"),
+                "连接阶段归一化应优先取英文标准阶段并折叠换行与多空白");
+        checkEq("等待无线热点就绪",
+                normStage.invoke(null, "等待无线热点就绪", "   ", "secret_key_123456"),
+                "英文标准阶段为空时应回退展示阶段");
+        String stageScrubbed = (String) normStage.invoke(
+                null, "", "Connecting mac=AA:BB:CC:DD:EE:FF ip=192.168.1.10 key=secret_key_123456", "secret_key_123456");
+        check(!stageScrubbed.contains("AA:BB:CC:DD:EE:FF")
+                        && !stageScrubbed.contains("192.168.1.10")
+                        && !stageScrubbed.contains("secret_key_123456"),
+                "连接阶段文案必须经过敏感信息脱敏");
+        checkEq("", normStage.invoke(null, "  ", null, ""), "空阶段文案应返回空串");
+
+        // 真实 CarPlayStatus.HotspotReady 阶段模板（existing_wifi_ready / status_hotspot_ready）裸 SSID 脱敏回归
+        String existingWifiEn = (String) normStage.invoke(
+                null,
+                "现有 Wi-Fi 就绪：张三的 iPhone · 5 GHz · 信道 149 · 192.168.43.1",
+                "Existing Wi-Fi ready: 张三的 iPhone · 5 GHz · channel 149 · 192.168.43.1",
+                "secret_key_123456");
+        checkEq("Existing Wi-Fi ready: <REDACTED_SSID> · 5 GHz · channel 149 · <REDACTED_IP>",
+                existingWifiEn,
+                "英文 existing_wifi_ready 模板必须脱敏裸 SSID 与 IP，并保留频段/信道诊断信息");
+        String existingWifiZh = (String) normStage.invoke(
+                null,
+                "现有 Wi-Fi 就绪：张三的 iPhone · 5 GHz · 信道 149 · 192.168.43.1",
+                "",
+                "secret_key_123456");
+        check(!existingWifiZh.contains("张三") && !existingWifiZh.contains("iPhone")
+                        && existingWifiZh.contains("<REDACTED_SSID>") && existingWifiZh.contains("<REDACTED_IP>"),
+                "中文回退 existing_wifi_ready 模板必须脱敏裸 SSID 与 IP");
+        String hotspotReadyEn = (String) normStage.invoke(
+                null,
+                "热点就绪：车机热点、极氪001-张三、5 GHz，信道 149",
+                "Hotspot ready: Car hotspot, 极氪001-张三, 5 GHz, channel 149",
+                "secret_key_123456");
+        checkEq("Hotspot ready: Car hotspot, <REDACTED_SSID>, 5 GHz, channel 149",
+                hotspotReadyEn,
+                "英文 status_hotspot_ready 模板必须脱敏第 2 段裸 SSID 并保留后端/频段/信道");
+        String hotspotReadyCommaSsid = (String) normStage.invoke(
+                null,
+                "",
+                "Hotspot ready: Local hotspot, Alice, Bob iPhone, 5 GHz, channel 36",
+                "");
+        checkEq("Hotspot ready: Local hotspot, <REDACTED_SSID>, 5 GHz, channel 36",
+                hotspotReadyCommaSsid,
+                "SSID 内部包含逗号时仍须完整脱敏");
+        String hotspotReadyZh = (String) normStage.invoke(
+                null,
+                "热点就绪：车机热点、极氪001-张三、5 GHz，信道 149",
+                "",
+                "");
+        check(!hotspotReadyZh.contains("张三") && !hotspotReadyZh.contains("极氪001")
+                        && hotspotReadyZh.contains("<REDACTED_SSID>") && hotspotReadyZh.contains("5 GHz"),
+                "中文回退 status_hotspot_ready 模板必须脱敏裸 SSID");
+        String hotspotReadyLongSsid = (String) normStage.invoke(
+                null,
+                "",
+                "Hotspot ready: Local hotspot, 张三的超长个人热点名称".repeat(1) + "X".repeat(120) + ", 5 GHz, channel 149",
+                "");
+        check(!hotspotReadyLongSsid.contains("张三") && !hotspotReadyLongSsid.contains("XXXX")
+                        && hotspotReadyLongSsid.contains("<REDACTED_SSID>"),
+                "超长裸 SSID 必须在 120 字节裁剪前完成脱敏");
+
+        // BufferQueueProducer dequeueBuffer,TIMED_OUT 突发折叠 & 深蓝属性噪音过滤
+        check(!((Boolean) logFilter.invoke(null,
+                "01-01 20:10:00.001 W/libc (1234): Access denied finding property \"persist.vendor.buffers.more.apps\"")),
+                "应过滤非极氪平台 persist.vendor.buffers.more.apps 属性拒绝噪音");
+        check(!((Boolean) logFilter.invoke(null,
+                "01-01 20:10:00.002 W/libc (1234): selinux vendor_display_buffer_prop denied")),
+                "应过滤 vendor_display_buffer_prop 噪音");
+        java.util.List<String> burstLines = new java.util.ArrayList<String>();
+        burstLines.add("01-01 19:50:29.100 I/xcertplay-usb(27348): session started");
+        for (int i = 0; i < 50; i++) {
+            burstLines.add("01-01 19:50:29." + String.format("%03d", 200 + i)
+                    + " E/BufferQueueProducer(27348): [SurfaceView[com.freeplay.app/com.shilapi.xcertplay.SameTaskCarPlayHostActivity]#10] dequeueBuffer,TIMED_OUT buf=0xb400, state=DEQUEUED");
+        }
+        burstLines.add("01-01 19:50:30.000 E/BufferQueueProducer(27348): [SurfaceTexture-0] queueBuffer: BufferQueue has been abandoned");
+        burstLines.add("01-01 19:50:30.100 I/xcertplay-usb(27348): session active");
+        java.lang.reflect.Method filterBatch = analyticsCls.getDeclaredMethod(
+                "fpFilterLogcatLines", java.util.List.class, int.class, String.class);
+        @SuppressWarnings("unchecked")
+        java.util.List<String> filteredBurst = (java.util.List<String>) filterBatch.invoke(null, burstLines, 60, "secret_key_123456");
+        checkEq(5, filteredBurst.size(), "50 条重复 dequeueBuffer TIMED_OUT 应折叠为首条+1 条汇总，释放诊断配额");
+        check(filteredBurst.get(1).contains("dequeueBuffer,TIMED_OUT"), "应保留第 1 条 dequeueBuffer TIMED_OUT 原文线索");
+        check(filteredBurst.get(2).contains("BufferQueue has been abandoned"), "不得误折叠致命 BufferQueue has been abandoned 行");
+        check(filteredBurst.get(4).contains("x49"), "折叠汇总应准确统计省略条数 x49");
+
+        // DeviceProfileCollector ro.vendor.dhu_type 条件门禁校验
+        check(!safeProps.contains("ro.vendor.dhu_type"), "ro.vendor.dhu_type 不得无条件放在通用 SAFE_SYSTEM_PROPS 中");
+        java.lang.reflect.Method shouldProbeDhu = Class.forName("com.freeplay.analytics.DeviceProfileCollector")
+                .getDeclaredMethod("fpShouldProbeZeekrVendorDhuProp",
+                        String.class, String.class, String.class, String.class, String.class, String.class, Map.class);
+        check((Boolean) shouldProbeDhu.invoke(null, "aptiv", "Qualcomm", "Zeekr DHU for arm64", "zeekr_dhu", "zeekr_dhu", "", Collections.emptyMap()),
+                "极氪 001/007 (aptiv/zeekr_dhu) 必须继续探测 ro.vendor.dhu_type");
+        check((Boolean) shouldProbeDhu.invoke(null, "qti", "Qualcomm QTI", "msmnile_gvmq for arm64", "zeekr_dhu_sa8295", "zeekr_dhu_sa8295", "", Collections.emptyMap()),
+                "极氪 7X/007GT/9X (zeekr_dhu_sa8295) 必须继续探测 ro.vendor.dhu_type");
+        Map<String, String> zeekrPropMap = new HashMap<String, String>();
+        zeekrPropMap.put("persist.sys.vehiclecode", "DC1E-A2-BASE");
+        check((Boolean) shouldProbeDhu.invoke(null, "unknown", "unknown", "unknown", "unknown", "unknown", "", zeekrPropMap),
+                "已读到极氪车型属性时必须继续探测 ro.vendor.dhu_type");
+        check(!((Boolean) shouldProbeDhu.invoke(null, "Deepal", "Megatronix", "S07", "andes", "andes", "", Collections.emptyMap())),
+                "深蓝 S07 非极氪车机不得探测 ro.vendor.dhu_type");
+        check(!((Boolean) shouldProbeDhu.invoke(null, "Xiaomi", "Xiaomi", "25113PN0EC", "pudding", "pudding", "", Collections.emptyMap())),
+                "小米/红米手机不得探测 ro.vendor.dhu_type");
+        check(!((Boolean) shouldProbeDhu.invoke(null, "GRI", "GRI", "PAD", "PAD", "PAD", "", Collections.emptyMap())),
+                "非极氪平板不得探测 ro.vendor.dhu_type");
+
         System.out.println("全部埋点策略 JVM 单元测试通过：共 " + passed + " 项断言");
     }
 }

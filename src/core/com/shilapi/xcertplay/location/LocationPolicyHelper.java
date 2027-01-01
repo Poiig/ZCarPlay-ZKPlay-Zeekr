@@ -5,16 +5,19 @@ import java.util.List;
 
 /**
  * 车机定位上报策略辅助类：
- * 1. 严格限制非 GPS（network/fused）定位的精度上限，杜绝无精度兜底导致车机粗定位覆盖 iPhone 原生定位（解决天气/地图显示位置偏移）。
+ * 1. 严格限制非 GPS（network/fused）定位的精度上限（50m），杜绝无精度兜底导致车机粗定位覆盖 iPhone 原生定位（解决天气/地图显示位置偏移）。
  * 2. 将 UTC-8 HAL 时钟偏差修正限定在 8 小时 ±5 分钟窗口内，防止 7~9+ 小时前的历史缓存位置被误判为最新定位。
- * 3. 校验经纬度有限性与合法范围，限制停车锚定仅使用真实 GPS 定位并在无 GPS 时重置。
+ * 3. 校验经纬度有限性与合法范围，限制停车锚定仅使用真实 GPS 定位并在无 GPS 时重置，并拒绝 0m 伪高精度与虚高 NMEA 锁星伪造。
  */
 public final class LocationPolicyHelper {
     public static final long GPS_FRESH_MILLIS = 3000L;
     public static final long FALLBACK_FRESH_MILLIS = 5000L;
     public static final float FALLBACK_MAX_ACCURACY_METERS = 50.0f;
-    public static final float COARSE_ACCURACY_METERS = 100.0f;
+    public static final float COARSE_ACCURACY_METERS = 50.0f;
     public static final float GPS_MAX_ACCURACY_METERS = 200.0f;
+    public static final double UNKNOWN_NMEA_HDOP = 5.0d;
+    public static final int UNKNOWN_NMEA_SATELLITES = 4;
+    public static final int MAX_NMEA_SATELLITES = 12;
 
     public static final long ZONE_SKEW_MILLIS = 28_800_000L;
     public static final long ZONE_SKEW_MIN_DELTA_MILLIS = 28_500_000L;
@@ -60,7 +63,38 @@ public final class LocationPolicyHelper {
             return true;
         }
         float v = accuracyMeters.floatValue();
-        return Float.isFinite(v) && v >= 0.0f && v <= GPS_MAX_ACCURACY_METERS;
+        // 拒绝 0m（部分车机 HAL 未锁星/陈旧定位会返回 0.0f）与超过 200m 的粗精度
+        return Float.isFinite(v) && v > 0.0f && v <= GPS_MAX_ACCURACY_METERS;
+    }
+
+    /**
+     * 计算 NMEA GPGGA 的 HDOP 水平精度因子：
+     * 缺少有效精度（null / 非有限 / <= 0）时返回保守值 5.0，不再伪造 1.0 高精度锁星。
+     */
+    public static double computeNmeaHdop(Double accuracyMeters) {
+        if (accuracyMeters == null) {
+            return UNKNOWN_NMEA_HDOP;
+        }
+        double val = accuracyMeters.doubleValue();
+        if (!Double.isFinite(val) || val <= 0.0d) {
+            return UNKNOWN_NMEA_HDOP;
+        }
+        return Math.min(50.0d, Math.max(0.5d, val / 5.0d));
+    }
+
+    /**
+     * 计算 NMEA GPGGA 的卫星数量：
+     * 非 GPS 来源或缺少有效卫星数（null / <= 0）时返回保守基线 4，不再伪造 8 颗强锁星。
+     */
+    public static int computeNmeaSatellites(Integer satellitesUsed) {
+        if (satellitesUsed == null) {
+            return UNKNOWN_NMEA_SATELLITES;
+        }
+        int val = satellitesUsed.intValue();
+        if (val <= 0) {
+            return UNKNOWN_NMEA_SATELLITES;
+        }
+        return Math.min(val, MAX_NMEA_SATELLITES);
     }
 
     public static boolean isValidNonGpsAccuracy(Float accuracyMeters, float maxMeters) {
@@ -73,7 +107,7 @@ public final class LocationPolicyHelper {
 
     /**
      * 启动时读取系统 getLastKnownLocation 缓存的准入过滤（Android Location 便捷入口）：
-     * 丢弃过期缓存以及缺少精度或精度超过 100m 的非 GPS 缓存定位。
+     * 丢弃过期缓存以及缺少精度或精度超过 50m 的非 GPS 缓存定位。
      */
     public static boolean shouldSeedLastKnownLocation(
             String provider,
@@ -88,7 +122,7 @@ public final class LocationPolicyHelper {
 
     /**
      * 启动时读取系统 getLastKnownLocation 缓存的准入过滤：
-     * 丢弃过期缓存以及缺少精度或精度超过 100m 的非 GPS 缓存定位。
+     * 丢弃过期缓存以及缺少精度或精度超过 50m 的非 GPS 缓存定位。
      */
     public static boolean shouldSeedLastKnown(
             String provider,
@@ -227,10 +261,9 @@ public final class LocationPolicyHelper {
                 continue;
             }
             Float acc = accuraciesMeters[i];
-            boolean gps = isGpsProvider(providers[i]);
             boolean accOk = acc != null
                     && Float.isFinite(acc.floatValue())
-                    && (gps ? acc.floatValue() >= 0.0f : acc.floatValue() > 0.0f)
+                    && acc.floatValue() > 0.0f
                     && acc.floatValue() <= FALLBACK_MAX_ACCURACY_METERS;
             if (accOk && (bestAccurateIdx < 0 || age < bestAccurateAge)) {
                 bestAccurateIdx = i;
@@ -241,7 +274,7 @@ public final class LocationPolicyHelper {
             return bestAccurateIdx;
         }
 
-        // 3) 再次窗口内的有效 GPS 定位（卫星优先于 50~100m 的网络定位）
+        // 3) 再次窗口内的有效 GPS 定位（卫星优先于非 GPS 网络定位）
         int bestGpsIdx = -1;
         long bestGpsAge = Long.MAX_VALUE;
         for (int i = 0; i < n; i++) {
@@ -260,7 +293,7 @@ public final class LocationPolicyHelper {
             return bestGpsIdx;
         }
 
-        // 4) 最后仅接受 100m 以内的非 GPS 定位，绝不无上限兜底粗定位
+        // 4) 最后仅接受 50m 以内的非 GPS 定位，绝不无上限兜底粗定位
         int bestNonGpsIdx = -1;
         long bestNonGpsAge = Long.MAX_VALUE;
         for (int i = 0; i < n; i++) {

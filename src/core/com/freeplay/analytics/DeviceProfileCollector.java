@@ -74,7 +74,6 @@ public final class DeviceProfileCollector {
             "persist.sys.vehiclecode",
             "persist.sys.platform.name",
             "persist.sys.hmi.version",
-            "ro.vendor.dhu_type",
             "ro.zeekr.vehicle.type",
             "ro.ecarx.vehicle.type",
             "ro.product.vehicle.type",
@@ -119,6 +118,13 @@ public final class DeviceProfileCollector {
             "persist.sys.zeekr.ota.version",
             "persist.zeekr.os.version",
             "persist.zeekr.ota.version"
+    };
+
+    /** 仅在极氪/吉利/亿咖通平台设备上条件探测的厂商属性，避免在深蓝等非极氪车机与手机上刷 SELinux Access denied 日志。 */
+    private static final String ZEEKR_VENDOR_DHU_TYPE_PROP = "ro.vendor.dhu_type";
+    private static final String[] ZEEKR_VENDOR_MARKERS = {
+            "zeekr", "ecarx", "geely", "aptiv", "dhu",
+            "dc1e", "cs1e", "cx1e", "cc1e", "bx1e", "ef1e", "ex1e", "ex1h", "uxca", "cm2e", "dx1e"
     };
 
     private static final String[] SAFE_SETTINGS_KEYS = {
@@ -1198,6 +1204,48 @@ public final class DeviceProfileCollector {
         }
     }
 
+    /** 判断当前设备是否疑似极氪/吉利/亿咖通系车机，仅在此类设备上读取 ro.vendor.dhu_type。 */
+    public static boolean fpShouldProbeZeekrVendorDhuProp(
+            String brand,
+            String manufacturer,
+            String model,
+            String device,
+            String product,
+            String fingerprint,
+            Map<String, String> collectedProps) {
+        StringBuilder combined = new StringBuilder();
+        if (brand != null) combined.append(brand).append(' ');
+        if (manufacturer != null) combined.append(manufacturer).append(' ');
+        if (model != null) combined.append(model).append(' ');
+        if (device != null) combined.append(device).append(' ');
+        if (product != null) combined.append(product).append(' ');
+        if (fingerprint != null) combined.append(fingerprint);
+        String lower = combined.toString().toLowerCase(Locale.US);
+        for (String marker : ZEEKR_VENDOR_MARKERS) {
+            if (lower.contains(marker)) {
+                return true;
+            }
+        }
+        if (collectedProps != null && !collectedProps.isEmpty()) {
+            for (Map.Entry<String, String> e : collectedProps.entrySet()) {
+                String k = e.getKey();
+                String v = e.getValue();
+                if (k == null || v == null || v.trim().isEmpty()) {
+                    continue;
+                }
+                if ("persist.sys.vehiclecode".equals(k)
+                        || "persist.sys.platform.name".equals(k)
+                        || k.startsWith("ro.zeekr.")
+                        || k.startsWith("ro.ecarx.")
+                        || k.startsWith("persist.zeekr.")
+                        || k.startsWith("persist.sys.zeekr.")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static Map<String, String> fpReadSystemPropsCached() {
         if (cachedProps != null) {
             return cachedProps;
@@ -1213,6 +1261,19 @@ public final class DeviceProfileCollector {
                         String s = ((String) val).trim();
                         if (!s.isEmpty()) {
                             map.put(key, s);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (fpShouldProbeZeekrVendorDhuProp(
+                    Build.BRAND, Build.MANUFACTURER, Build.MODEL, Build.DEVICE, Build.PRODUCT, Build.FINGERPRINT, map)) {
+                try {
+                    Object val = get.invoke(null, ZEEKR_VENDOR_DHU_TYPE_PROP, "");
+                    if (val instanceof String) {
+                        String s = ((String) val).trim();
+                        if (!s.isEmpty()) {
+                            map.put(ZEEKR_VENDOR_DHU_TYPE_PROP, s);
                         }
                     }
                 } catch (Throwable ignored) {
