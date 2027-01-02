@@ -211,8 +211,12 @@ public final class AppUpdateController {
                         } catch (Throwable ignored) {
                         }
                     }
-                } else if (code >= 400 && code < 500 && code != 429) {
-                    return "";
+                } else {
+                    // 非 200 响应主动关闭错误流，防止底层连接/解压流未显式关闭触发资源回收警告
+                    fpCloseQuietly(conn.getErrorStream());
+                    if (code >= 400 && code < 500 && code != 429) {
+                        return "";
+                    }
                 }
                 EdgeRouteManager.fpMarkRouteFailure(app, pinnedIp);
             } catch (Throwable ignored) {
@@ -492,6 +496,11 @@ public final class AppUpdateController {
         } catch (Throwable ignored) {
             return true;
         }
+    }
+
+    private static void fpCloseQuietly(InputStream is) {
+        if (is == null) return;
+        try { is.close(); } catch (Throwable ignored) {}
     }
 
     private static String fpReadTextQuiet(InputStream is, int maxBytes) {

@@ -2464,6 +2464,14 @@ public class CarPlayHostActivity extends androidx.activity.ComponentActivity {
     protected void onResume() throws kotlin.NoWhenBranchMatchedException {
         android.view.View view;
         super.onResume();
+        if (com.shilapi.xcertplay.transport.BluetoothWaitPolicy.maybeWakePendingReconnect(
+                (android.content.Context) this,
+                this.reconnectScheduled,
+                this.reconnectWaitsForBluetooth,
+                this.pendingReconnect,
+                this.mainHandler)) {
+            appendLog("Bluetooth enabled while away; resuming pending reconnect");
+        }
         com.shilapi.xcertplay.TrialNotices.INSTANCE.visible((android.app.Activity) this, new kotlin.jvm.functions.Function0() { // from class: com.shilapi.xcertplay.CarPlayHostActivity$$ExternalSyntheticLambda41
             public final java.lang.Object invoke() {
                 return java.lang.Boolean.valueOf(this.f$0.appNight);
@@ -11266,7 +11274,12 @@ public class CarPlayHostActivity extends androidx.activity.ComponentActivity {
             };
             this.pendingReconnect = runnable;
             this.reconnectWaitsForBluetooth = kotlin.text.StringsKt.contains(str2, com.shilapi.xcertplay.transport.BluetoothRadioCheck.RADIO_OFF_MARK, true);
-            this.mainHandler.postDelayed(runnable, jCoerceAtMost);
+            if (com.shilapi.xcertplay.transport.BluetoothWaitPolicy.shouldScheduleTimedReconnect(
+                    (android.content.Context) this, this.reconnectWaitsForBluetooth)) {
+                this.mainHandler.postDelayed(runnable, jCoerceAtMost);
+            } else {
+                appendLog("Bluetooth is off; waiting for Bluetooth to turn on before reconnecting");
+            }
         }
     }
 

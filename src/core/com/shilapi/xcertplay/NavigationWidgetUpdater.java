@@ -33,7 +33,10 @@ public final class NavigationWidgetUpdater {
         if (context2 == null) {
             return;
         }
-        android.appwidget.AppWidgetManager appWidgetManager = android.appwidget.AppWidgetManager.getInstance(context2);
+        android.appwidget.AppWidgetManager appWidgetManager = com.shilapi.xcertplay.AppWidgetAvailabilityGuard.getAvailableManager(context2);
+        if (appWidgetManager == null) {
+            return;
+        }
         try {
             kotlin.Result.Companion companion = kotlin.Result.Companion;
             obj = kotlin.Result.constructor-impl(appWidgetManager.getAppWidgetIds(new android.content.ComponentName(context2, (java.lang.Class<?>) com.shilapi.xcertplay.NavigationWidget.class)));
