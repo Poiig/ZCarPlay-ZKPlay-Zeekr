@@ -38,6 +38,25 @@ public final class VpnTransportGuard {
     }
 
     /**
+     * 严格判断异常文案是否属于有线 USB NCM 通道断连（不含通用无线 Socket closed）。
+     */
+    public static boolean isStrictlyWiredNcmDisconnectMessage(String message) {
+        if (message == null) {
+            return false;
+        }
+        String trimmed = message.trim();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        return lower.startsWith("android could not queue the ncm read request")
+                || lower.startsWith("android could not initialize the ncm read request")
+                || lower.startsWith("android returned no ncm read request")
+                || lower.startsWith("ncm bridge is closed")
+                || lower.startsWith("ncm read failed");
+    }
+
+    /**
      * 判断异常文案是否属于有线 USB NCM 拔线或底层会话释放时的预期断连异常。
      */
     public static boolean isWiredNcmDisconnectMessage(String message) {
@@ -51,12 +70,18 @@ public final class VpnTransportGuard {
         if (isSocketClosedMessage(trimmed)) {
             return true;
         }
-        String lower = trimmed.toLowerCase(Locale.ROOT);
-        return lower.startsWith("android could not queue the ncm read request")
-                || lower.startsWith("android could not initialize the ncm read request")
-                || lower.startsWith("android returned no ncm read request")
-                || lower.startsWith("ncm bridge is closed")
-                || lower.startsWith("ncm read failed");
+        return isStrictlyWiredNcmDisconnectMessage(trimmed);
+    }
+
+    /**
+     * 判断是否为空闲/预连接态（无活跃 CarPlay 会话）的预期传输断连：
+     * - 无线空闲态监听套接字关闭（Socket closed）；
+     * - 有线 USB 预连接/重枚举复位期的 NCM 断连（Android could not queue/initialize/returned no NCM read request、
+     *   NCM bridge is closed、NCM read failed）。
+     * 该场景应静默重连，不应误报 carplay_error；有活跃会话时的异常仍交由既有活跃态链路处理，不在此处静默吞掉。
+     */
+    public static boolean isIdleTransportDisconnect(String message, boolean hasActiveSession) {
+        return !hasActiveSession && isWiredNcmDisconnectMessage(message);
     }
 
     /**

@@ -2121,8 +2121,8 @@ public final class BlindSpotController {
         }
         boolean zBooleanValue = ((Boolean) obj).booleanValue();
         pendingStart = zBooleanValue;
-        fpQueueSvcAudit(1500L);
         if (zBooleanValue) {
+            fpQueueSvcAudit(1500L);
             log("Keep-alive FGS requested (" + str + ")");
             return;
         }

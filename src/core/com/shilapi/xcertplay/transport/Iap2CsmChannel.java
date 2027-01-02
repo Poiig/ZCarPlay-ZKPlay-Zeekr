@@ -5,8 +5,8 @@ public final class Iap2CsmChannel implements java.lang.AutoCloseable {
 
     public static final com.shilapi.xcertplay.transport.Iap2CsmChannel.Companion INSTANCE = new com.shilapi.xcertplay.transport.Iap2CsmChannel.Companion(null);
     private static final long DEFAULT_SEND_TIMEOUT_MILLIS = 5000;
-    private static final int MAX_PENDING_FRAMES = 64;
-    private static final int MAX_PENDING_FRAME_BYTES = 1048576;
+    private static final int MAX_PENDING_FRAMES = 256;
+    private static final int MAX_PENDING_FRAME_BYTES = 4194304;
     private static final long MAX_TIMEOUT_MILLIS = 300000;
     private static final long NANOS_PER_MILLISECOND = 1000000;
     private boolean closed;
@@ -187,7 +187,7 @@ public final class Iap2CsmChannel implements java.lang.AutoCloseable {
 
     private final void enqueue(com.shilapi.xcertplay.iap2.wire.Iap2Frame frame) throws java.lang.Throwable {
         int length = frame.fpEncodedSlice().length;
-        if (this.receivedFrames.size() >= 64 || length > 1048576 - this.receivedBytes) {
+        if (this.receivedFrames.size() >= 256 || length > 4194304 - this.receivedBytes) {
             fpOpFailClosed(new java.io.IOException("CSM received-frame queue limit exceeded"));
             throw new kotlin.KotlinNothingValueException();
         }

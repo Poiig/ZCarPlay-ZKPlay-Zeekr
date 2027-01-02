@@ -273,7 +273,7 @@ public final class CarPlayHostActivity$createSessionListener$1 implements com.sh
             carPlayHostActivity.appendLog("Ignoring trailing transport disconnect during active reconnect");
             return;
         }
-        boolean idleSocketClosed = com.shilapi.xcertplay.network.VpnTransportGuard.isIdleSocketClosed(str, hasActiveSession);
+        boolean idleSocketClosed = com.shilapi.xcertplay.network.VpnTransportGuard.isIdleTransportDisconnect(str, hasActiveSession);
         if (!idleSocketClosed) {
             com.zcplay.plugin.sdk.PluginRegistry pluginRegistry = com.zcplay.plugin.sdk.PluginRegistry.INSTANCE;
             java.lang.String strFpFetchConnectedNodeTag = com.shilapi.xcertplay.CarPlayBackgroundSession.INSTANCE.fpFetchConnectedNodeTag();

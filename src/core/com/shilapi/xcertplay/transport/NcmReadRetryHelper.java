@@ -13,11 +13,14 @@ import java.util.function.Supplier;
  * 以便恢复偶发内核请求句柄失效；若设备已真实拔出或初始化失败则安全清理并返回 null。
  */
 public final class NcmReadRetryHelper {
+    public static final long RECREATE_SETTLE_DELAY_MS = 15L;
+
     private NcmReadRetryHelper() {
     }
 
     /**
-     * 关闭旧 UsbRequest 并创建初始化一个新的 UsbRequest；任一步骤失败返回 null 且确保新句柄不泄漏。
+     * 关闭旧 UsbRequest，在失败恢复路径上短暂等待 15ms 让底层 USB 端点完成瞬态复位，
+     * 再创建并初始化一次新 UsbRequest；任一步骤失败或线程被中断时返回 null 且确保新句柄不泄漏。
      */
     public static UsbRequest recreateUsbReadRequest(
             final UsbDeviceConnection connection,
@@ -31,6 +34,18 @@ public final class NcmReadRetryHelper {
                         req.close();
                     }
                 },
+                (connection != null && inEndpoint != null)
+                        ? new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    Thread.sleep(RECREATE_SETTLE_DELAY_MS);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }
+                        }
+                        : null,
                 (connection != null && inEndpoint != null)
                         ? new Supplier<UsbRequest>() {
                             @Override
@@ -48,11 +63,24 @@ public final class NcmReadRetryHelper {
     }
 
     /**
-     * 通用纯 JVM 可测重建骨架：保证旧句柄必定尝试关闭、新句柄初始化失败或抛异常时必定关闭并返回 null。
+     * 通用纯 JVM 可测重建骨架（无等待钩子，向后兼容）。
      */
     public static <T> T recreateRequest(
             T oldRequest,
             Consumer<T> closer,
+            Supplier<T> factory,
+            Predicate<T> initializer) {
+        return recreateRequest(oldRequest, closer, null, factory, initializer);
+    }
+
+    /**
+     * 通用纯 JVM 可测重建骨架：保证旧句柄必定尝试关闭、等待期间若线程被中断则中止重建、
+     * 新句柄初始化失败或抛异常时必定关闭并返回 null。
+     */
+    public static <T> T recreateRequest(
+            T oldRequest,
+            Consumer<T> closer,
+            Runnable settlePause,
             Supplier<T> factory,
             Predicate<T> initializer) {
         if (oldRequest != null && closer != null) {
@@ -63,6 +91,15 @@ public final class NcmReadRetryHelper {
         }
         if (factory == null || initializer == null) {
             return null;
+        }
+        if (settlePause != null) {
+            try {
+                settlePause.run();
+            } catch (Throwable ignored) {
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                return null;
+            }
         }
         T fresh = null;
         try {

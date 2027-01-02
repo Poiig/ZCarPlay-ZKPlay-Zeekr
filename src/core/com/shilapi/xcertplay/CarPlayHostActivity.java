@@ -2548,6 +2548,30 @@ public class CarPlayHostActivity extends androidx.activity.ComponentActivity {
         }
         this.wirelessPermissionsReady = !this.wirelessEnabled || fpHoldsRequiredRadioGrants();
         fpPresentMissingRadioGrant();
+        boolean canRecoverExhaustedWireless = this.startupRetryStopped
+                && this.wirelessEnabled
+                && this.wirelessPermissionsReady
+                && !this.menuOpen
+                && !this.handshakeResetInProgress
+                && !this.shuttingDown.get()
+                && this.activeAirPlaySession == null
+                && this.activeDisplaySize != null
+                && com.shilapi.xcertplay.CarPlayBackgroundSession.INSTANCE.isOwner(this);
+        if (com.shilapi.xcertplay.transport.ReconnectBackoffPolicy.shouldAutoRecoverExhaustedWirelessStartup(
+                context,
+                canRecoverExhaustedWireless,
+                this.startupRetryBudget.getRetries())) {
+            this.startupRetryBudget.fpCustomReattempt();
+            this.startupRetryStopped = false;
+            this.reconnectAttempts = 0;
+            android.view.View retryBtn = this.startupRetryButton;
+            if (retryBtn != null) {
+                retryBtn.setVisibility(8);
+            }
+            appendLog("Resuming wireless CarPlay startup after returning to foreground");
+            java.lang.String connectingText = getString(com.shilapi.xcertplay.host.R.string.connecting_to_your_iphone);
+            fpRestartAutoStream(connectingText);
+        }
         this.advancedAudioChannelMapping = this.advancedAudioChannelMappingSupported && com.shilapi.xcertplay.AirPlayPersistence.INSTANCE.fpPullAdvancedSoundChMapping(context);
         if (!this.menuOpen) {
             this.gestureFingerCount = com.shilapi.xcertplay.AirPlayPersistence.INSTANCE.fpPullPrefsSwipeFingers(context);
@@ -11238,6 +11262,7 @@ public class CarPlayHostActivity extends androidx.activity.ComponentActivity {
             java.lang.Long lFpUpcomingWaitMs = (wirelessStartupFailure == null || !wirelessStartupFailure.getRetryable()) ? null : this.startupRetryBudget.fpUpcomingWaitMs();
             if (wirelessStartupFailure != null && lFpUpcomingWaitMs == null) {
                 this.startupRetryStopped = true;
+                com.shilapi.xcertplay.transport.ReconnectBackoffPolicy.recordStartupStop(wirelessStartupFailure.getRetryable());
                 android.view.View view = this.startupRetryButton;
                 if (view != null) {
                     view.setVisibility(0);
@@ -11263,6 +11288,8 @@ public class CarPlayHostActivity extends androidx.activity.ComponentActivity {
             } else {
                 jCoerceAtMost = kotlin.text.StringsKt.contains(str, "AirPlay iAP tunnel", true) ? 15000L : kotlin.ranges.RangesKt.coerceAtMost(j * (1 << kotlin.ranges.RangesKt.coerceAtMost(this.reconnectAttempts, 4)), 30000L);
             }
+            jCoerceAtMost = com.shilapi.xcertplay.transport.ReconnectBackoffPolicy.adjustReconnectDelayMs(
+                    str, str2, jCoerceAtMost, this.reconnectAttempts);
             this.reconnectAttempts++;
             appendLog(str + "; retrying in " + jCoerceAtMost + "ms generation=" + i + " startupFailure=" + wirelessStartupFailure + " startupRetries=" + this.startupRetryBudget.getRetries());
             final int i2 = this.controlRunningCount;

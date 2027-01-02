@@ -133,6 +133,10 @@ public final class BlindSpotThreadGuard {
         } catch (Throwable ignored) {
         }
         try {
+            session.abortCaptures();
+        } catch (Throwable ignored) {
+        }
+        try {
             session.close();
         } catch (Throwable ignored) {
         }
